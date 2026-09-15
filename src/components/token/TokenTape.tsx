@@ -4,7 +4,7 @@
  * 图表下方：活动（成交流）+ 持有者。
  * 新成交 WS 插入；持有者 HTTP。两表都虚拟滚动。
  */
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { useTapeTab } from "@/components/layout/TapeTabContext";
 import { VirtualRows } from "@/components/token/VirtualRows";
 import { useTokenHolders } from "@/hooks/useTokenHolders";
@@ -20,7 +20,17 @@ import type { HolderRow, TradeRow } from "@/lib/types";
 
 type TradeFilter = "all" | "kol";
 
-function ActivityRow({ row }: { row: TradeRow }) {
+// 模块级常量：传给虚拟列表的函数必须是稳定引用，否则每次渲染都会重建测量器
+const EMPTY: never[] = [];
+const tradeKey = (row: TradeRow) => row.id;
+const holderKey = (row: HolderRow) => row.id;
+const renderTrade = (row: TradeRow) => <ActivityRow row={row} />;
+const renderHolder = (row: HolderRow, i: number) => (
+  <HolderRowView row={row} rank={i + 1} />
+);
+
+// 每来一笔成交整张表都会重渲；memo 之后只有新行真正渲染，老行按 key 原地复用
+const ActivityRow = memo(function ActivityRow({ row }: { row: TradeRow }) {
   const tone = row.side === "buy" ? "text-emerald-400" : "text-red-400";
   return (
     <div className="grid h-9 grid-cols-[52px_44px_72px_72px_80px_64px_1fr] items-center gap-2 px-3 text-[12px]">
@@ -44,9 +54,15 @@ function ActivityRow({ row }: { row: TradeRow }) {
       </span>
     </div>
   );
-}
+});
 
-function HolderRowView({ row, rank }: { row: HolderRow; rank: number }) {
+const HolderRowView = memo(function HolderRowView({
+  row,
+  rank,
+}: {
+  row: HolderRow;
+  rank: number;
+}) {
   return (
     <div className="grid h-11 grid-cols-[1.4fr_0.9fr_1.1fr_0.9fr_0.9fr_0.8fr] items-center gap-2 border-b border-white/[0.04] px-3 text-[12px]">
       <span className="flex min-w-0 items-center gap-2 truncate">
@@ -74,19 +90,24 @@ function HolderRowView({ row, rank }: { row: HolderRow; rank: number }) {
       </span>
     </div>
   );
-}
+});
 
-export function TokenTape({ tokenId }: { tokenId: string }) {
+export const TokenTape = memo(function TokenTape({
+  tokenId,
+}: {
+  tokenId: string;
+}) {
   const { tab } = useTapeTab();
   const [filter, setFilter] = useState<TradeFilter>("all");
   const trades = useTokenTrades(tokenId);
   const holders = useTokenHolders(tokenId);
 
   const rows = useMemo(() => {
-    const list = trades.data ?? [];
+    const list = trades.data ?? EMPTY;
     if (filter === "kol") return list.filter((t) => t.tag === "kol");
     return list;
   }, [trades.data, filter]);
+  const holderRows = holders.data?.holders ?? EMPTY;
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden bg-[#0b0e11]">
@@ -116,7 +137,8 @@ export function TokenTape({ tokenId }: { tokenId: string }) {
           <VirtualRows
             items={rows}
             rowHeight={36}
-            renderRow={(row) => <ActivityRow row={row} />}
+            getKey={tradeKey}
+            renderRow={renderTrade}
           />
         </div>
       )}
@@ -142,12 +164,13 @@ export function TokenTape({ tokenId }: { tokenId: string }) {
             <span className="text-right">持仓时长</span>
           </div>
           <VirtualRows
-            items={holders.data?.holders ?? []}
+            items={holderRows}
             rowHeight={44}
-            renderRow={(row, i) => <HolderRowView row={row} rank={i + 1} />}
+            getKey={holderKey}
+            renderRow={renderHolder}
           />
         </div>
       )}
     </div>
   );
-}
+});

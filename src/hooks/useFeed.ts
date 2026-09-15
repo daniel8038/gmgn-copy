@@ -2,7 +2,10 @@
 
 /**
  * 把单例 feed 接到 React 生命周期：挂载订阅、卸载退订。
- * onMsg 请用 useCallback 包住，否则每次 render 都会反复退订/订阅。
+ *
+ * onMsg 必须用 useCallback 包住。effect 的依赖里有它，
+ * 每次 render 都换一个新函数 = 每次 render 都退订再订阅一遍，
+ * 高频页面上这会变成不停地发 subscribe/unsubscribe 帧。
  */
 import { useEffect, useState } from "react"
 import { feed, type FeedListener, type WsStatus } from "@/lib/feed"

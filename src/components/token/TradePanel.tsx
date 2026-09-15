@@ -1,15 +1,17 @@
 "use client"
 
 /** 买卖 UI 占位：只按现价换算数量，按钮 disabled，没有真正下单。 */
-import { useMemo, useState } from "react"
+import { memo, useMemo, useState } from "react"
+import { useTokenTicker } from "@/hooks/useTokenTicker"
 import { fmtMcap, fmtPrice } from "@/lib/format"
 
 type TradePanelProps = {
+  id: string
   symbol: string
-  price: number
 }
 
-export function TradePanel({ symbol, price }: TradePanelProps) {
+export const TradePanel = memo(function TradePanel({ id, symbol }: TradePanelProps) {
+  const price = useTokenTicker(id).data?.price ?? 0
   const [side, setSide] = useState<"buy" | "sell">("buy")
   const [pay, setPay] = useState("0.1")
 
@@ -73,4 +75,4 @@ export function TradePanel({ symbol, price }: TradePanelProps) {
       </div>
     </aside>
   )
-}
+})

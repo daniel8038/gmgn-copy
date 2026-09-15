@@ -8,7 +8,7 @@
  * - 切 KOL/我的成交：只 refreshMarks，不重建图
  * - 新标记：datafeed 收到 WS mark → onMarksChange → refreshMarks
  */
-import { useEffect, useRef } from "react"
+import { memo, useEffect, useRef } from "react"
 import { chartSymbol, type ChartView } from "@/lib/tv/chartView"
 import { createDatafeed } from "@/lib/tv/createDatafeed"
 import { loadChartingLibrary } from "@/lib/tv/loadChartingLibrary"
@@ -55,7 +55,7 @@ type TvChartProps = {
   bnbUsd: number
 }
 
-export function TvChart({ tokenId, symbol, view, onViewChange, supply, bnbUsd }: TvChartProps) {
+export const TvChart = memo(function TvChart({ tokenId, symbol, view, onViewChange, supply, bnbUsd }: TvChartProps) {
   const hostRef = useRef<HTMLDivElement>(null)
   const widgetRef = useRef<WidgetApi | null>(null)
   const chartRef = useRef<ChartApi | null>(null)
@@ -173,17 +173,19 @@ export function TvChart({ tokenId, symbol, view, onViewChange, supply, bnbUsd }:
     }
   }, [tokenId, symbol])
 
-  // 换轴等于换品种：先记下时间窗口，数据回来再 setVisibleRange，否则 1s 历史不够会像跳空
+  // 换轴等于换品种：先记下时间窗口，数据回来再 setVisibleRange，否则 1s 历史不够会像跳空。
+  // 依赖只取 yAxis/quote 两个字段（不是整个 view），showKol 变化不该触发 setSymbol。
+  const { yAxis, quote } = view
   useEffect(() => {
     paintHeaderRef.current?.()
-    const next = chartSymbol(tokenId, view)
+    const next = chartSymbol(tokenId, { yAxis, quote })
     if (next === symbolRef.current) return
     const chart = chartRef.current
     if (!chart) return
     const range = chart.getVisibleRange()
     symbolRef.current = next
     chart.setSymbol(next, () => restoreRange(chart, range))
-  }, [tokenId, view.yAxis, view.quote])
+  }, [tokenId, yAxis, quote])
 
   // 只过滤标记，不必 setSymbol
   useEffect(() => {
@@ -196,4 +198,4 @@ export function TvChart({ tokenId, symbol, view, onViewChange, supply, bnbUsd }:
       <div ref={hostRef} className="absolute inset-0 overflow-hidden" />
     </div>
   )
-}
+})

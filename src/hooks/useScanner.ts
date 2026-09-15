@@ -2,29 +2,46 @@
 
 /**
  * 战壕扫链：数据只来自 WS `scanner_batch`，写入 TanStack Query 缓存。
- * 不用 SSE；queryFn 返回空数组，真正更新全靠 setQueryData。
+ * 不用 SSE；queryFn 返回空数据，真正更新全靠 setQueryData。
+ *
+ * 分组在写缓存时就做掉，而不是渲染时 useMemo：
+ * setQueryData 会走结构共享（replaceEqualDeep），没变的行对象和没变的那一列数组
+ * 都会沿用旧引用，于是 TokenColumn / TokenCard 的 memo 才真的拦得住重渲染。
  */
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { useCallback, useMemo } from "react"
+import { useCallback } from "react"
 import { useFeedChannel, useFeedStatus } from "@/hooks/useFeed"
 import type { FeedMsg } from "@/lib/feed"
 import type { TokenRow, TokenStatus } from "@/lib/types"
+
+type ScannerData = {
+  rows: TokenRow[]
+  byStatus: Record<TokenStatus, TokenRow[]>
+}
+
+const EMPTY: ScannerData = { rows: [], byStatus: { new: [], soon: [], graduated: [] } }
+
+function group(rows: TokenRow[]): ScannerData {
+  const byStatus: Record<TokenStatus, TokenRow[]> = { new: [], soon: [], graduated: [] }
+  for (const row of rows) byStatus[row.status]?.push(row)
+  return { rows, byStatus }
+}
 
 export function useScanner() {
   const queryClient = useQueryClient()
   const wsState = useFeedStatus()
 
-  const { data: rows = [] } = useQuery({
+  const { data } = useQuery({
     queryKey: ["scanner"],
-    queryFn: async (): Promise<TokenRow[]> => [],
-    initialData: [],
+    queryFn: async (): Promise<ScannerData> => EMPTY,
+    initialData: EMPTY,
     staleTime: Infinity,
   })
 
   const onMsg = useCallback(
     (msg: FeedMsg) => {
       if (msg.type === "scanner_batch" && msg.rows) {
-        queryClient.setQueryData(["scanner"], msg.rows)
+        queryClient.setQueryData(["scanner"], group(msg.rows))
       }
     },
     [queryClient],
@@ -32,12 +49,5 @@ export function useScanner() {
 
   useFeedChannel("scanner", onMsg)
 
-  // 三列战壕：新创建 / 即将打满 / 已开盘，只是前端按 status 分组
-  const byStatus = useMemo(() => {
-    const group: Record<TokenStatus, TokenRow[]> = { new: [], soon: [], graduated: [] }
-    for (const row of rows) group[row.status].push(row)
-    return group
-  }, [rows])
-
-  return { rows, byStatus, wsState }
+  return { rows: data.rows, byStatus: data.byStatus, wsState }
 }

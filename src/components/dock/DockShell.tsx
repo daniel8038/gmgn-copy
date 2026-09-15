@@ -36,15 +36,16 @@ export function DockShell({ children, className = "" }: { children: ReactNode; c
     const schedule = () => {
       if (!raf) raf = requestAnimationFrame(apply)
     }
+    const scrollOpts = { capture: true, passive: true } as const
     apply()
-    window.addEventListener("resize", schedule)
-    window.addEventListener("scroll", schedule, true)
+    window.addEventListener("resize", schedule, { passive: true })
+    window.addEventListener("scroll", schedule, scrollOpts)
     const ro = new ResizeObserver(schedule)
     ro.observe(el)
     return () => {
       if (raf) cancelAnimationFrame(raf)
       window.removeEventListener("resize", schedule)
-      window.removeEventListener("scroll", schedule, true)
+      window.removeEventListener("scroll", schedule, scrollOpts)
       ro.disconnect()
     }
   }, [])

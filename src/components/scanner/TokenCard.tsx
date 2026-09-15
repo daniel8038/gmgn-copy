@@ -1,7 +1,13 @@
 "use client"
 
-/** 点卡片进 /token/[id]。KOL 小头像可关；MC/价格跟工具条 quote 走。 */
+/**
+ * 点卡片进 /token/[id]。KOL 小头像可关；MC/价格跟工具条 quote 走。
+ *
+ * 扫链每批推 30+ 行，但真正变动的只有几行；Query 的结构共享会保留没变的行对象，
+ * 配合这里的 memo，一批推送只重渲染真正跳动的那几张卡。
+ */
 import Link from "next/link"
+import { memo } from "react"
 import { avatarUrl, fmtMcap, fmtPrice, pctClass, shortAddr, timeAgo } from "@/lib/format"
 import type { QuoteMode, TokenRow } from "@/lib/types"
 
@@ -11,13 +17,14 @@ type TokenCardProps = {
   showKol: boolean
 }
 
-export function TokenCard({ row, quote, showKol }: TokenCardProps) {
+export const TokenCard = memo(function TokenCard({ row, quote, showKol }: TokenCardProps) {
   const quoteValue = quote === "mcap" ? fmtMcap(row.mcap) : fmtPrice(row.price)
 
+  // content-visibility：滚出视口的卡片浏览器直接跳过布局/绘制，省掉一套虚拟列表
   return (
     <Link
       href={`/token/${row.id}`}
-      className="flex gap-2.5 border-b border-[#1e2329] px-3 py-2.5 hover:bg-white/[0.03]"
+      className="flex gap-2.5 border-b border-[#1e2329] px-3 py-2.5 [contain-intrinsic-size:auto_96px] [content-visibility:auto] hover:bg-white/[0.03]"
     >
       <div className="relative shrink-0">
         {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -26,6 +33,8 @@ export function TokenCard({ row, quote, showKol }: TokenCardProps) {
           alt=""
           width={44}
           height={44}
+          loading="lazy"
+          decoding="async"
           className="h-11 w-11 rounded-lg bg-[#1a1f24] object-cover"
         />
         {showKol && (
@@ -35,6 +44,8 @@ export function TokenCard({ row, quote, showKol }: TokenCardProps) {
             alt=""
             width={16}
             height={16}
+            loading="lazy"
+            decoding="async"
             className="absolute -bottom-0.5 -right-0.5 h-4 w-4 rounded-full border border-[#111] bg-[#222]"
           />
         )}
@@ -88,4 +99,4 @@ export function TokenCard({ row, quote, showKol }: TokenCardProps) {
       </div>
     </Link>
   )
-}
+})

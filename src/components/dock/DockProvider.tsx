@@ -50,20 +50,29 @@ export function DockProvider({ children }: { children: ReactNode }) {
   const hintLeftRef = useRef<HTMLDivElement | null>(null)
   const hintRightRef = useRef<HTMLDivElement | null>(null)
 
+  // localStorage 只能在客户端读，所以首帧必须先用默认布局渲染再补水；
+  // 这是「从外部存储同步一次」，不是派生 state，规则在这里不适用。
   useEffect(() => {
     const saved = loadDock()
     zRef.current = Math.max(zRef.current, ...DOCK_TABS.map((t) => saved[t.id].z))
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setPanels(saved)
     setMounted(true)
   }, [])
 
+  // 持久化放在提交后并防抖：localStorage 是同步 IO，不能在 setState 更新函数里做，
+  // 否则点一下窗口就卡一次主线程（StrictMode 下还会写两遍）
+  const dirtyRef = useRef(false)
+  useEffect(() => {
+    if (!dirtyRef.current) return
+    const t = setTimeout(() => saveDock(panels), 150)
+    return () => clearTimeout(t)
+  }, [panels])
+
   const write = useCallback(
     (fn: (prev: Record<DockId, DockPanel>) => Record<DockId, DockPanel>) => {
-      setPanels((prev) => {
-        const next = fn(prev)
-        saveDock(next)
-        return next
-      })
+      dirtyRef.current = true
+      setPanels(fn)
     },
     [],
   )
@@ -82,11 +91,14 @@ export function DockProvider({ children }: { children: ReactNode }) {
     [],
   )
 
+  // 已经在最上层就整个跳过，避免「点一下面板 = 一次全局 setState + 一次落盘」
   const raise = useCallback(
     (id: DockId) => {
-      zRef.current += 1
-      const z = zRef.current
-      write((prev) => (prev[id].z === z ? prev : { ...prev, [id]: { ...prev[id], z } }))
+      write((prev) => {
+        if (prev[id].z === zRef.current) return prev
+        zRef.current += 1
+        return { ...prev, [id]: { ...prev[id], z: zRef.current } }
+      })
     },
     [write],
   )

@@ -7,7 +7,9 @@
     "mock:ws": "node ../mock-ws/server.mjs",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint src",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run typecheck && npm run lint"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.102.8",

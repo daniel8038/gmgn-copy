@@ -6,8 +6,8 @@
  * 跟手的关键：拖动期间只写 node.style.transform = translate3d(Δ指针)，
  * 位移严格等于指针位移 → 光标和窗口零误差，且全程不触发 React 渲染。
  */
+import dynamic from "next/dynamic"
 import { useRef } from "react"
-import { DockBody } from "@/components/dock/DockBodies"
 import { useDock } from "@/components/dock/DockProvider"
 import {
   DOCK_MAX_W,
@@ -19,6 +19,11 @@ import {
   type DockId,
   type DockPanel as Panel,
 } from "@/lib/dock"
+
+// 工具窗内容不开窗就永远用不到，单独切一个 chunk，别压在首屏包里
+const DockBody = dynamic(() => import("@/components/dock/DockBodies").then((m) => m.DockBody), {
+  ssr: false,
+})
 
 export function DockPanel({ id, panel }: { id: DockId; panel: Panel }) {
   const { close, raise, liftToFloat, drop, setSize, showHint } = useDock()

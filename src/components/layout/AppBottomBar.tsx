@@ -2,6 +2,7 @@
 
 /** 全站底栏：每页都有。仓位/收藏等弹窗；活动/持有者切详情表。 */
 import { useDock } from "@/components/dock/DockProvider"
+import { NetStatusChip } from "@/components/layout/NetStatusChip"
 import { useTapeTab } from "@/components/layout/TapeTabContext"
 import { DOCK_TABS } from "@/lib/dock"
 
@@ -45,6 +46,9 @@ export function AppBottomBar() {
           {item.title}
         </button>
       ))}
+      <div className="ml-auto flex shrink-0 items-center pl-4">
+        <NetStatusChip />
+      </div>
     </nav>
   )
 }

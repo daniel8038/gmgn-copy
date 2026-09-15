@@ -157,7 +157,7 @@ export function createDatafeed(ctx: DatafeedCtx) {
     string,
     { resolution: string; onTick: (bar: TvBar) => void; view: ChartView; last?: TvBar }
   >()
-  let cachedMarks: RawMark[] = []
+  const cachedMarks: RawMark[] = []
   let marksReady = false
 
   const upsertMark = (m: RawMark) => {
