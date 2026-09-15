@@ -1,6 +1,10 @@
 import type { NextConfig } from "next"
+import { resolveMockApiOrigin } from "./src/lib/env"
 
 const isProd = process.env.NODE_ENV === "production"
+
+/** 与 src/lib/env.ts、.env.development / .env.production 同一套逻辑 */
+const MOCK_API_ORIGIN = resolveMockApiOrigin()
 
 const nextConfig: NextConfig = {
   // 少发一个没用的响应头
@@ -25,10 +29,11 @@ const nextConfig: NextConfig = {
   async rewrites() {
     return [
       {
-        // 浏览器用 /api/mock/*，Next 转到本机 mock-ws:8787。改完这文件要重启 next dev。
+        // 浏览器用 /api/mock/*，Next 转到 MOCK_API_ORIGIN（开发默认本机 mock-ws:8787）。
+        // 改完这文件或环境变量要重启 next dev；Vercel 改 MOCK_API_ORIGIN 后要重新 Deploy。
         // 走同源代理还有两个附带好处：不用配 CORS，Cookie 也能带上。
         source: "/api/mock/:path*",
-        destination: "http://127.0.0.1:8787/:path*",
+        destination: `${MOCK_API_ORIGIN}/:path*`,
       },
     ]
   },

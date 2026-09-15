@@ -11,9 +11,8 @@
  * 这里刻意不依赖 React：它是个普通模块单例，React 只通过 hooks 订阅它。
  * 好处是切页、StrictMode 双挂载都不会把连接掐了重建。
  */
+import { WS_URL } from "@/lib/env"
 import type { TokenRow } from "./types"
-
-const WS_URL = process.env.NEXT_PUBLIC_WS_URL ?? "ws://localhost:8787"
 
 export type WsStatus = "idle" | "connecting" | "live" | "retry"
 export type FeedMsg = { type: string; id?: string; channel?: string; rows?: TokenRow[] } & Record<string, unknown>
