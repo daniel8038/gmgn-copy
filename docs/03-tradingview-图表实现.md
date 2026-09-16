@@ -9,6 +9,8 @@ src/lib/tv/createDatafeed.ts          Datafeed：历史、实时、标记
 src/lib/tv/chartView.ts               显示层状态：价格/市值、USD/BNB、乘数、pricescale
 src/lib/tv/mountChartHeader.ts        把自定义开关注入图表自带顶栏
 src/lib/tv/resolution.ts              周期字符串 → 毫秒
+src/lib/tv/limitOrder.ts              假限价单：类型、USD ↔ 图表价换算
+src/components/token/VSplit.tsx       图表/成交表的可拖分栏（见 06 号文档）
 mock-ws/server.mjs                    /klines、/marks + WS 的 bar / mark
 ```
 
@@ -315,16 +317,32 @@ if (msg.type === "mark" && msg.id === tokenId) {
 }
 ```
 
-历史部分在第一次 `getMarks` 时懒加载，用 `marksReady` 标志只拉一次：
+历史部分在第一次 `getMarks` 时懒加载。这里**存的是 Promise 而不是布尔标志**：
 
 ```ts
-if (!marksReady) {
-  const remote = await fetchMarks(tokenId)
+let marksLoad: Promise<void> | null = null
+// ...
+marksLoad ??= fetchMarks(tokenId).then((remote) => {
   const seen = new Set(cachedMarks.map((m) => m.id))
-  for (const m of remote) if (!seen.has(m.id)) cachedMarks.push(m)
-  marksReady = true
-}
+  for (const m of remote) if (!seen.has(m.id)) upsertMark(m)
+})
+await marksLoad
 ```
+
+用 `let marksReady = false` + `if (!marksReady) { await fetch...; marksReady = true }` 是有 bug 的：
+`getMarks` 是异步的，而库在初始化时经常**连续调好几次**（不同时间窗口）。第二次进来时第一次的 `await` 还没回来、
+标志还是 `false`，于是又发一次请求。存 Promise 就是前面第 1 节那个 **single-flight** 模式，请求只会有一发，
+后到的调用等同一个 Promise。
+
+还有一点容易忽略：`cachedMarks` 是被 WS 一直往里 push 的，页面开几小时就是个纯内存泄漏。所以封了顶：
+
+```ts
+const MAX_MARKS = 800
+// upsertMark 里
+if (cachedMarks.length > MAX_MARKS) cachedMarks.splice(0, cachedMarks.length - MAX_MARKS)
+```
+
+丢最老的那批没有副作用——图表只会请求可视区间附近的 mark，滚很远的历史本来也要重新拉。
 
 ### 6.2 过滤开关也走 getMarks
 
@@ -387,11 +405,100 @@ btn.innerHTML = `<span>显示</span>`
 btn.addEventListener("click", ...)
 ```
 
-三个注意点：
+四个注意点：
 
 1. **必须在 `headerReady()` 之后**，否则拿不到容器
 2. **iframe 里没有 Tailwind**，样式只能写 inline（`mountChartHeader.ts` 里那一堆 `cssText` 就是这个原因）
 3. `useTradingViewStyle: false` 才能完全自己控制样式
+4. **下拉面板不能待在顶栏里**，见下面 7.1
+
+### 7.1 下拉面板必须挂到 iframe 的 body 上
+
+"显示"那个下拉面板一开始是 `position:absolute` 放在按钮内部的，结果是：
+**点按钮毫无反应**——其实 `display` 已经变成 `block` 了，面板也有正常尺寸，
+只是被顶栏裁掉了，完全看不见。
+
+顶栏是按「横向滚动的工具条」设计的，按钮到 body 之间有五层裁剪：
+
+```
+DIV.group-MBOVGQRI          overflow: hidden
+DIV.scrollWrap-wXGVFOC9     overflow: auto hidden  +  contain: content
+DIV.wrap-wXGVFOC9           overflow: hidden
+DIV.wrapOverflow-wXGVFOC9   overflow: hidden
+DIV.overflowWrap-qqNP9X6e   overflow: hidden
+```
+
+注意 `scrollWrap` 上那个 `contain: content`——它连 `position: fixed` 都会拦住
+（`contain` 会创建新的包含块），所以光把 `absolute` 改成 `fixed` 也救不了，
+**必须把节点挪出这棵子树**：
+
+```ts
+const doc = showBtn.ownerDocument   // iframe 里的 document
+doc.body.appendChild(panel)         // 挂到 body，脱离顶栏的裁剪链
+
+// fixed 定位，坐标每次打开时按按钮的 rect 现算（顶栏能横向滚，位置会变）
+const place = () => {
+  const r = showBtn.getBoundingClientRect()
+  panel.style.top = `${Math.round(r.bottom + 8)}px`
+  const left = Math.min(r.left, doc.documentElement.clientWidth - panel.offsetWidth - 8)
+  panel.style.left = `${Math.round(Math.max(8, left))}px`
+}
+const setOpen = (open: boolean) => {
+  panel.style.display = open ? "block" : "none"
+  if (open) place()    // 必须先 display:block，offsetWidth 才量得到
+}
+```
+
+这其实就是 React 里 `createPortal` 解决的同一个问题（下拉/弹层要脱离祖先的
+`overflow` 和包含块），只不过这里是原生 DOM 版本。
+
+**事件也要挂在 iframe 自己的 `document` 上**。点外面收起来不能用
+`document.addEventListener`——那是外层页面的 document，图表里的点击根本传不出来：
+
+```ts
+doc.addEventListener("pointerdown", (e) => {
+  if (panel.style.display === "none") return
+  const target = e.target as Node | null
+  // 面板已经不是按钮的后代了，两个都要放过
+  if (target && (showBtn.contains(target) || panel.contains(target))) return
+  setOpen(false)
+})
+// 坐标是打开那一刻算的，布局一变就过期，直接收起来最省事
+doc.defaultView?.addEventListener("resize", () => setOpen(false))
+```
+
+这两个监听没有手动解绑：`widget.remove()` 会把整个 iframe 文档销毁，监听跟着一起没。
+如果挂在外层 document 上就必须自己解绑，否则切币会越积越多。
+
+顺带一提，`mountChartHeader` 里所有节点都改成用 `doc.createElement` 建
+（而不是外层的 `document.createElement`）。跨文档 `appendChild` 会自动 adopt、能用，
+但显式一点少踩坑。
+
+### 7.2 怎么定位这类「点了没反应」
+
+这个 bug 光看代码看不出来，因为逻辑完全正确。有效的查法是**去问 DOM 实际发生了什么**：
+
+```js
+// 在外层页面的控制台跑（iframe 同源，可以直接摸进去）
+const d = document.querySelector('iframe').contentDocument
+const panel = /* 找到面板 */
+panel.style.display            // "block" → 说明点击生效了，问题在可见性
+const r = panel.getBoundingClientRect()   // 有正常尺寸 → 不是没渲染
+d.elementFromPoint(r.left + r.width / 2, r.top + 12)   // 返回的不是面板 → 被裁了/被盖住
+```
+
+`elementFromPoint` 是这类问题的关键工具：**"元素有尺寸"和"元素真的在那儿能点"是两件事**。
+返回值不是你的元素，就去查祖先链的 `overflow` / `contain` / `z-index`：
+
+```js
+let n = panel, chain = []
+while (n && n !== d.documentElement) {
+  const cs = d.defaultView.getComputedStyle(n)
+  chain.push([n.className, cs.overflow, cs.contain, cs.position, cs.zIndex])
+  n = n.parentElement
+}
+console.table(chain)
+```
 
 `mountChartHeader` 返回一个 `paint()` 函数，外部状态变化时调它把按钮的选中态刷新一遍——因为这些按钮是原生 DOM，不在 React 的管辖范围内：
 
@@ -441,3 +548,226 @@ React 层面还有两件事（细节见 `01-nextjs-性能与工程化.md`）：
 | 图表区域每秒疯狂重渲染 | 父组件订阅了价格；或者传下来的 `supply` 浮点漂移 |
 | 拖分隔条时 iframe 盖住下面 | 没在 ResizeObserver 里钉死 iframe 样式 |
 | 快速切币后有孤儿 widget | 异步 boot 里缺 `disposed` 守卫 |
+| 挂单后图上有两条重叠线 | 预览线（draft）没清；应在 `onPlace` 里 `setDraft(null)` |
+| 拖限价线时页面卡顿 | `onMoving` 里每帧 `setState`；应只在 `onMove`（松手）提交 React |
+| 拖线时线在手里抖 | 没有 `draggingIdRef`，React 旧值把线回写了 |
+| 切到市值轴后拖线，线飞走 | 拖动回调闭包捕获了建线时的旧 `mul`，要在回调里重算 |
+| 点顶栏"显示"按钮完全没反应 | 面板被顶栏五层 `overflow:hidden` 裁掉了，要挂到 iframe 的 `body` 上（§7.1） |
+| 面板改成 `position:fixed` 还是被裁 | 祖先有 `contain: content`，它会创建新的包含块，`fixed` 也拦得住 |
+| 图表顶栏下拉面板点外面不收 | 监听挂在外层 `document`，要用 `showBtn.ownerDocument` |
+| 开着页面几小时越来越卡 | `cachedMarks` 没封顶，WS 一直往里 push |
+| 初始化时 `/marks` 被请求好几次 | 懒加载用了布尔标志，应该存 Promise（single-flight） |
+
+---
+
+## 10. 假限价单（Order Line）
+
+GMGN 图上那条可拖的限价线，用的是 Charting Library 的 **`createOrderLine()`** API（不是 Marks，也不是 Broker API 真下单）。
+
+### 10.1 数据流：React 管状态，图表管线
+
+```
+TokenWorkspace（状态中枢）
+  orders: LimitOrder[]     ← 已挂单
+  draft: LimitDraft|null  ← 预览线（还没点「挂单」）
+       │
+       ├─ TradePanel     改 side/pay/限价输入 → onDraftChange
+       └─ TvChart        createOrderLine 画线，拖线 → onDraftMove / onOrderMove
+```
+
+**原则：订单真相在 React，线只是视图。** 图表里不存业务状态，只根据 `orders` + `draft` 同步线条。
+
+相关文件：
+
+| 文件 | 职责 |
+|---|---|
+| `src/lib/tv/limitOrder.ts` | 类型、`makeDraft` / `createLimitOrder`、颜色、USD ↔ 图表价换算 |
+| `src/components/token/TokenWorkspace.tsx` | `orders` / `draft` 状态与回调 |
+| `src/components/token/TradePanel.tsx` | 买卖面板、输入框、挂单按钮 |
+| `src/components/token/TvChart.tsx` | `syncOrderLines`：创建/更新/删除 Order Line |
+
+### 10.2 两种线：预览 vs 已挂单
+
+| | 预览线 `DRAFT_LINE_ID` | 已挂单（每条 order.id） |
+|---|---|---|
+| 何时出现 | 选「限价」、填价格/数量 | 点「挂限价买/卖」 |
+| 虚线 | `setLineStyle(2)` 虚线 | `setLineStyle(0)` 实线 |
+| 取消按钮 | `setCancellable(false)` | `setCancellable(true)`，点 × 撤单 |
+| 撤单 | 切市价 / 换币 / 挂单成功后清 draft | `onCancel` 从 `orders` 删除 |
+
+### 10.3 价格单位：一律记 USD 单价
+
+和 K 线底层一致：**内存里只存 `priceUsd`（USD 单价）**。  
+切「价格/市值」「USD/BNB」时，用 `scaleMultiplier` 乘到 Y 轴：
+
+```ts
+// limitOrder.ts
+usdToChartPrice(priceUsd, mul)   // 写进 setPrice
+chartPriceToUsd(displayPrice, mul) // 从 getPrice() 读回 USD
+```
+
+这样换轴后线还在正确位置，和 `getBars` / `subscribeBars` 同一套乘数。
+
+### 10.4 同步线条：`syncOrderLines`
+
+这是典型的「**声明式 React 状态 → 命令式图表对象**」调和（reconcile）问题，写法和写一个迷你 diff 差不多。
+
+`TvChart` 里用一个 Map 缓存图表对象，**value 不只是线，还带上次刷样式用的 `side`**：
+
+```ts
+type LineEntry = { line: OrderLineApi; side: LimitSide }
+const linesRef = useRef(new Map<string, LineEntry>())
+```
+
+每次同步四步：
+
+1. **摘线**：遍历 Map，`orders`/`draft` 里已经没有的 id（撤单、预览转正式）`line.remove()` 并从 Map 删掉
+2. **建线**：新 id 走 `createOrderLine({ disableUndo: true })`，建完立刻绑拖动/撤单回调
+3. **刷样式**：只在**建线时**刷一次，或者 `side` 变了再刷
+4. **写值**：每次同步只写 `setPrice` + `setQuantity`
+
+第 3、4 步分开是个实打实的优化。以前是一个 `paintLine` 把 15 个 setter 全刷一遍：
+
+```ts
+// 一次性的：颜色、虚实、能不能撤，只跟 side 和「是不是预览线」有关
+function styleLine(line, side, isDraft) { /* ~15 个 setter */ }
+
+// 每次同步的：只有这两项真的会变
+function syncLineValue(line, priceUsd, tokenQty, mul) {
+  line.setPrice(usdToChartPrice(priceUsd, mul)).setQuantity(fmtQty(tokenQty))
+}
+```
+
+**每个 setter 都是一次跨 iframe 调用 + 一次可能的重绘。** 拖一条线的时候把所有线的 15 个属性全刷一遍，纯属白干。
+唯一会变的是预览线的 `side`（用户在面板上切买/卖），所以 Map 里记着 `side`，不一样才 `styleLine`。
+
+另外两个关键点：
+
+- **`draggingIdRef`**：正在被拖的线跳过 `setPrice`。不跳过的话，React 状态里的旧值会把手里的线拽回去，表现为抖动
+- 换轴（`yAxis` / `quote`）或 `supply` 变化时，effect 会再跑一遍同步，按新 `mul` 重算所有线的 Y 位置
+
+### 10.5 拖动与右侧面板双向同步
+
+**图表 → 面板**
+
+- `onMove`（松手）时 `getPrice()` → `chartPriceToUsd` → `onDraftMove` / `onOrderMove`  
+- **不在 `onMoving` 里 setState**：线由 TV 自己跟手（它在自己的 canvas 里重绘，完全不过 React），
+  松手才提交一次 React。`onMoving` 里 setState = 每帧一次 re-render + 一轮 diff，拖起来肉眼可见地黏
+- `onMoving` 里只做一件事：`draggingIdRef.current = id`，也就是打个"这条线正被人拿着"的标记
+
+**乘数必须在回调触发的那一刻重算**，这是个很隐蔽的闭包坑：
+
+```ts
+// ❌ 错：mul 是建线时算的，用户后来切了市值/BNB，这里还在用旧乘数
+const readUsd = (line) => chartPriceToUsd(line.getPrice(), mul)
+
+// ✅ 对：回调触发时重新算
+const readUsd = (line) =>
+  chartPriceToUsd(
+    line.getPrice(),
+    scaleMultiplier(viewRef.current, scaleRef.current.supply, scaleRef.current.bnbUsd),
+  )
+```
+
+`bindDrag` 只在建线时绑一次，闭包会把当时的 `mul` 永久捕获。切到市值轴之后拖一下线，
+换算回去的 USD 价就会差 `supply` 倍——线瞬间飞走。所有"绑一次、用很久"的回调都要警惕这件事，
+解法统一是：闭包里只捕获 ref，值在触发时现读。
+
+**面板 → 图表**
+
+- 输入框 `onChange` → `makeDraft` → `draft` 变化 → `syncOrderLines` 更新预览线  
+- `TradePanel` 用 `seededPrice`：**只在进限价模式时**用现价填一次，避免 WS 每 tick 把拖好的价拽回去  
+
+```tsx
+// TradePanel：现价只 seed 一次
+if (price > 0 && !seededPrice.current) {
+  seededPrice.current = true
+  applyLimitPrice(price)
+}
+```
+
+**面板跟 draft**
+
+```tsx
+// draft 被拖线改掉时，反写输入框（带 epsilon，避免 fmtPrice 来回抖）
+if (Math.abs(typed - draft.priceUsd) > epsilon) setLimitPrice(fmtPrice(draft.priceUsd))
+```
+
+### 10.6 挂单与撤单
+
+```tsx
+// TokenWorkspace
+const onPlace = (order) => {
+  setOrders((prev) => [...prev, order])
+  setDraft(null)  // 预览线消失，只留列表里那条
+}
+const onCancel = (id) => setOrders((prev) => prev.filter((o) => o.id !== id))
+```
+
+图表上点 Order Line 的取消：`onCancel` 回调里 `remove()` + 调 `onOrderCancel`。
+
+换币时上一枚代币的挂单当然不能残留。这里**不用 effect 清状态**，而是用 `key`：
+
+```tsx
+// TokenWorkspace：外层只负责取 meta，状态全在 TokenBody 里
+{meta && <TokenBody key={meta.id} meta={meta} />}
+```
+
+```tsx
+// ❌ 换币清状态的常见写法，React 19 的 lint 会直接报错
+useEffect(() => { setOrders([]); setDraft(null) }, [id])
+```
+
+理由是 effect 里同步 setState 会触发**级联渲染**：先用旧 `orders` 渲一帧，effect 再把它清空、又渲一帧。
+换成 `key` 之后 React 直接卸载旧子树、挂新的，所有 `useState` 天然回到初始值，一帧到位，
+`view`（价格/市值那些开关）也顺带重置了。
+
+> 规律：「某个 prop 变了就把一堆 state 清空」几乎总是 `key` 的活儿，不是 `useEffect` 的活儿。
+
+### 10.7 使用步骤（本地试）
+
+1. 进 `/token/tok_0`，右侧默认「限价」  
+2. 图上出现**虚线**预览（现价）  
+3. **拖动虚线**改价 → 右侧「限价」输入框跟着变  
+4. 改「支付 BNB」→ 线上数量标签更新  
+5. 点 **挂限价买** → 虚线变实线并进下方列表；预览线消失  
+6. 再拖实线 / 点线上 × 撤单  
+7. 切图表顶栏 **市值 / BNB** → 线仍贴在正确 Y 轴位置  
+
+### 10.8 接真链时要改什么
+
+当前是假单。接 Broker / 自有后端时：
+
+- `createLimitOrder` 改为调 API，返回 server order id  
+- `onMove` 防抖后调「改价」接口  
+- `onCancel` 调撤单接口  
+- 仍建议 **React 存订单列表 + TV 只负责画线**，和 GMGN 一致  
+
+顺便说下为什么不用官方的 **Broker API / Trading Terminal**：那是另一套授权（Trading Terminal），
+要实现一整套 `IBrokerConnectionAdapterHost` 接口（持仓、账户、DOM、订单生命周期），
+链上交易的语义（滑点、优先费、部分成交、回滚）跟它那套传统券商模型对不上。
+GMGN 这类产品也是只用 `createOrderLine` 画线、自己做下单面板。
+
+---
+
+## 11. 怎么调试跑在 iframe 里的图表
+
+图表整个在 iframe 里，所以常规调试手感不太一样：
+
+- **控制台要切 context**：DevTools Console 左上角的下拉框选那个 `charting_library` 的 frame，
+  否则 `$0`、`document` 全是外层页面的
+- **datafeed 打日志比看 UI 有效**：在 `getBars` / `subscribeBars` / `getMarks` 入口打点，
+  直接能看出库要的时间窗口、周期、`countBack` 是多少。90% 的"图上没数据"都在这一步就看明白了
+- **`enabled_features` / `disabled_features` 拼错不报错**，只是静默无效。改完没反应先查拼写
+- 生产构建里 `console.log` 会被 `next.config.ts` 的 `removeConsole` 去掉（保留 `error`/`warn`），
+  调试日志用 `console.warn` 能穿过去
+
+本项目 `disabled_features` 关掉的几项及原因：
+
+| feature | 为什么关 |
+|---|---|
+| `header_symbol_search` | 品种是 URL 决定的，搜索框会让用户切到不存在的 ticker |
+| `header_compare` | 对比功能要多品种 datafeed，没实现 |
+| `header_saveload` | 存图表布局要后端存储 |
+| `header_screenshot` | 会把请求发到 TradingView 的服务 |
+| `display_market_status` | 链上 24x7，没有开闭市概念 |

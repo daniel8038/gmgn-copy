@@ -340,6 +340,11 @@ const onMove = (ev: PointerEvent) => {
 只在四个时刻 setState：开/关、从贴边抬起、松手落位、改完尺寸。
 配套三件事：`setPointerCapture`（指针移出元素也照样收到事件）、`transform` 而不是 `left/top`（只触发合成，不触发布局）、`willChange` 在拖动期间临时打开（一直开着反而占显存）。
 
+图表/成交表中间那条分隔条（`VSplit`）更彻底：它**连 state 都没有**，尺寸的真相就在 DOM + 一个 ref 里，
+因为这个高度没有任何别的组件需要读。判断标准可以就这么简单——**这个值有没有别人要读？没有就别放进 state。**
+
+两处拖动的完整推导分别在 `05-底栏工具窗拖动实现.md` 和 `06-图表与成交表拖动分栏.md`。
+
 ### 3.7 别在渲染路径上做同步 IO
 
 原来每次点一下浮窗都会 `raise()` → setState → **在 setState 的 updater 里同步写 localStorage**。两个问题：

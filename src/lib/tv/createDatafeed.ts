@@ -46,6 +46,9 @@ type RawMark = {
   side: "buy" | "sell"
 }
 
+/** 标记缓存上限：WS 会一直推，超了就丢最老的 */
+const MAX_MARKS = 800
+
 function toMs(ts: number) {
   return ts < 1e12 ? ts * 1000 : ts
 }
@@ -158,12 +161,18 @@ export function createDatafeed(ctx: DatafeedCtx) {
     { resolution: string; onTick: (bar: TvBar) => void; view: ChartView; last?: TvBar }
   >()
   const cachedMarks: RawMark[] = []
-  let marksReady = false
+  // 首屏历史标记只拉一次；并发的 getMarks 复用同一个 promise，别打两次
+  let marksLoad: Promise<void> | null = null
 
   const upsertMark = (m: RawMark) => {
     const i = cachedMarks.findIndex((x) => x.id === m.id)
-    if (i >= 0) cachedMarks[i] = m
-    else cachedMarks.push(m)
+    if (i >= 0) {
+      cachedMarks[i] = m
+      return
+    }
+    cachedMarks.push(m)
+    // WS 长连一直推 mark，不封顶的话开着页面几小时就是个内存泄漏
+    if (cachedMarks.length > MAX_MARKS) cachedMarks.splice(0, cachedMarks.length - MAX_MARKS)
   }
 
   const onRealtime = (msg: FeedMsg) => {
@@ -276,14 +285,13 @@ export function createDatafeed(ctx: DatafeedCtx) {
       const view = ctx.getView()
       const fromSec = toUnixSec(from)
       const toSec = toUnixSec(to)
-      if (!marksReady) {
-        const remote = await fetchMarks(tokenId)
+      marksLoad ??= fetchMarks(tokenId).then((remote) => {
         const seen = new Set(cachedMarks.map((m) => m.id))
         for (const m of remote) {
-          if (!seen.has(m.id)) cachedMarks.push(m)
+          if (!seen.has(m.id)) upsertMark(m)
         }
-        marksReady = true
-      }
+      })
+      await marksLoad
       const marks = cachedMarks
         .filter((m) => {
           const t = toUnixSec(m.time)
