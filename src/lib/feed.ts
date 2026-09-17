@@ -18,13 +18,27 @@ export type WsStatus = "idle" | "connecting" | "live" | "retry"
 export type FeedMsg = { type: string; id?: string; channel?: string; rows?: TokenRow[] } & Record<string, unknown>
 export type FeedListener = (msg: FeedMsg) => void
 
-/** 后端推的 type → 前端频道名。同一 token 通道里会混 bar / trade / mark。 */
+/**
+ * 后端推的消息 → 前端频道名。
+ *
+ * - scanner_batch        扫链合批
+ * - kline（带 interval）  K 线按「代币 + 周期」分频道，换周期就是换频道
+ * - trade / bar / mark   token:id 一条频道混着走（顶栏价、成交列表、图表标记）
+ */
 function channelOf(msg: FeedMsg): string | null {
   if (msg.type === "scanner_batch") return "scanner"
+  if (msg.type === "kline") {
+    return msg.id && msg.interval ? klineChannel(String(msg.id), String(msg.interval)) : null
+  }
   if (msg.type === "trade" || msg.type === "bar" || msg.type === "mark") {
     return msg.id ? `token:${msg.id}` : null
   }
   return null
+}
+
+/** K 线频道名：代币 + 周期。和后端约定一致（类似交易所的 `btcusdt@kline_1m`）。 */
+export function klineChannel(id: string, interval: string) {
+  return `kline:${id}:${interval}`
 }
 
 const PING_MS = 2000
@@ -43,6 +57,8 @@ class FeedClient {
   private pingLost = 0
   private latency: number | null = null
   private readonly channels = new Map<string, Set<FeedListener>>()
+  /** 频道的附加订阅参数（如 K 线的 id / interval），重连重放时要一起带上 */
+  private readonly channelParams = new Map<string, Record<string, unknown>>()
   private readonly statusListeners = new Set<(s: WsStatus) => void>()
   private readonly latencyListeners = new Set<(ms: number | null) => void>()
 
@@ -76,8 +92,11 @@ class FeedClient {
   /**
    * 订阅某频道；返回的函数在 React useEffect cleanup 里调用即可。
    * 引用计数：同一频道被 N 个组件订阅，对后端始终只有一条 subscribe。
+   *
+   * params 是发给后端的附加字段（K 线要带 id / interval）。真实行情后端
+   * 一般不只认频道字符串，还要结构化参数，这里一并存下来供重连重放。
    */
-  subscribe(channel: string, fn: FeedListener) {
+  subscribe(channel: string, fn: FeedListener, params?: Record<string, unknown>) {
     let set = this.channels.get(channel)
     const first = !set || set.size === 0
     if (!set) {
@@ -85,9 +104,10 @@ class FeedClient {
       this.channels.set(channel, set)
     }
     set.add(fn)
+    if (params) this.channelParams.set(channel, params)
     this.ensureOpen()
     if (first && this.ws?.readyState === WebSocket.OPEN) {
-      this.send({ type: "subscribe", channel })
+      this.send({ type: "subscribe", channel, ...params })
     }
     return () => this.unsubscribe(channel, fn)
   }
@@ -97,8 +117,10 @@ class FeedClient {
     if (!set) return
     set.delete(fn)
     if (set.size === 0) {
+      const params = this.channelParams.get(channel)
       this.channels.delete(channel)
-      this.send({ type: "unsubscribe", channel })
+      this.channelParams.delete(channel)
+      this.send({ type: "unsubscribe", channel, ...params })
     }
   }
 
@@ -162,9 +184,9 @@ class FeedClient {
       this.setStatus("live")
       this.sendPing()
       this.ping = setInterval(() => this.sendPing(), PING_MS)
-      // 重连后必须重放订阅，否则扫链/图表会静默停更
+      // 重连后必须重放订阅（含 K 线的 interval），否则扫链/图表会静默停更
       for (const channel of this.channels.keys()) {
-        this.send({ type: "subscribe", channel })
+        this.send({ type: "subscribe", channel, ...this.channelParams.get(channel) })
       }
     }
 
