@@ -10,6 +10,27 @@
  *
  * ref 很多：TV 是命令式 iframe  widget，见组件内「为什么这么多 ref」注释块。
  * 三个 Effect 分工：① boot 建 widget  ② yAxis/quote 换 symbol  ③ orders 同步限价线
+ *
+ * 【限价单 + TradingView 怎么配合】（状态在 React，画线在 TV iframe）
+ *
+ *   TradePanel（右侧）                    TokenWorkspace（state）
+ *   ─────────────────                    ───────────────────────
+ *   输入限价/数量 → makeDraft              orders[]  已挂的单
+ *   onDraftChange(draft)        ──→       draft     预览（还没点挂单）
+ *   点「挂限价」→ createLimitOrder         onPlace / onMove / onCancel
+ *        → onPlace(order)
+ *
+ *   TvChart 只负责「把 state 画成线」，不存订单：
+ *   ┌─────────────────────────────────────────────────────────────┐
+ *   │ chart.createOrderLine()  →  iframe 里一条可拖水平线          │
+ *   │ line.setPrice(y轴价)     →  和 K 线共用 Y 轴（要 × mul 换算）│
+ *   │ line.onMove              →  松手 → onDraftMove / onOrderMove │
+ *   │ line.onCancel            →  点 × → onOrderCancel            │
+ *   │ syncOrderLines()         →  React orders/draft 变化时对齐线图 │
+ *   └─────────────────────────────────────────────────────────────┘
+ *
+ *   预览线 id = "__draft__"（虚线、无撤单按钮）
+ *   正式单 id = lo_xxx（实线、可撤）
  */
 import { memo, useEffect, useRef } from "react";
 import {
@@ -32,6 +53,11 @@ import { mountChartHeader } from "@/lib/tv/mountChartHeader";
 
 type VisibleRange = { from: number; to: number };
 
+/**
+ * TradingView Broker / Trading Platform 能力：图表上的「订单线」。
+ * 文档里叫 Order Line；我们用的是 chart.createOrderLine()（Charting Library 扩展）。
+ * 线在 iframe 内渲染，和 K 线同一价格坐标系，所以 setPrice 填的是「当前 Y 轴显示价」不是裸 USD。
+ */
 type OrderLineApi = {
   remove: () => void;
   getPrice: () => number;
@@ -72,7 +98,7 @@ type ChartApi = {
   createOrderLine?: (options?: { disableUndo?: boolean }) => OrderLineApi;
 };
 
-/** 线上挂的实例 + 上次刷样式用的 side（side 变了要重刷颜色） */
+/** linesRef 里一条记录：TV 返回的 line 对象 + 上次 side（买/卖切换时要重刷颜色） */
 type LineEntry = { line: OrderLineApi; side: LimitSide };
 
 function fmtQty(qty: number) {
@@ -116,8 +142,17 @@ function syncLineValue(
   priceUsd: number,
   tokenQty: number,
   mul: number,
+  /** 程序写价时屏蔽 onMove，避免 setPrice 误触发回调写脏 React state */
+  suppressMove?: { current: boolean },
 ) {
-  line.setPrice(usdToChartPrice(priceUsd, mul)).setQuantity(fmtQty(tokenQty));
+  if (suppressMove) suppressMove.current = true;
+  try {
+    line
+      .setPrice(usdToChartPrice(priceUsd, mul))
+      .setQuantity(fmtQty(tokenQty));
+  } finally {
+    if (suppressMove) suppressMove.current = false;
+  }
 }
 
 type WidgetApi = {
@@ -185,7 +220,7 @@ export const TvChart = memo(function TvChart({
    * 所以拆成三类 ref（下面分组注释）：
    *   A. TV 实例句柄 — 挂载 DOM、widget、chart API
    *   B. 最新 props 镜像 — 每次 render 写 .current，异步回调里读最新值
-   *   C. 命令式副作用 — 限价线 Map、拖动中 id、顶栏重绘、symbol 去重
+   *   C. 命令式副作用 — 限价线 Map、suppressMove、顶栏重绘、symbol 去重
    *
    * 配合 memo：父组件 price/orders 变了，TvChart 可以 re-render 只同步限价线，
    * 但不会拆掉整个 TradingView widget。
@@ -218,8 +253,8 @@ export const TvChart = memo(function TvChart({
   // ── C. 命令式副作用（React 管不了的 TV 对象状态）──────────────────
   /** 图上已创建的 OrderLine 实例；React state 里没有这些 iframe 里的线 */
   const linesRef = useRef(new Map<string, LineEntry>());
-  /** 正在拖哪条线；拖动中不回写 React，防止旧 props 把线拽回去抖动 */
-  const draggingIdRef = useRef<string | null>(null);
+  /** 程序 syncLineValue 写价时屏蔽 onMove（e4c1ae3 用 onMoving 会误锁，见 bindDrag） */
+  const suppressMoveRef = useRef(false);
   /** mountChartHeader 返回的重绘函数；showKol 等变时刷新 iframe 顶栏按钮态 */
   const paintHeaderRef = useRef<(() => void) | null>(null);
   /** 当前 chartSymbol；和 next 比可避免重复 setSymbol（同轴不触发整图重载） */
@@ -235,12 +270,24 @@ export const TvChart = memo(function TvChart({
   onOrderCancelRef.current = onOrderCancel;
   onDraftMoveRef.current = onDraftMove;
 
-  /** 限价线同步逻辑；用 ref 包函数体，effect / setSymbol 回调里调 .current() 避免陈旧闭包 */
+  /**
+   * ═══ 限价线同步（React state → TV OrderLine）══════════════════════════
+   *
+   * 触发时机：
+   *   - chart.onChartReady 后第一次
+   *   - useEffect([orders, draft, yAxis, quote, supply, bnbUsd])
+   *   - setSymbol 换轴完成后（价格乘数变了，要重算 setPrice）
+   *
+   * 算法：diff —— React 有而 Map 没有 → createOrderLine；Map 有而 React 没有 → remove
+   */
   const syncOrderLinesRef = useRef<() => void>(() => {});
   syncOrderLinesRef.current = () => {
     const chart = chartRef.current;
     const create = chart?.createOrderLine;
+    // 部分 build / 未 ready 时没有 createOrderLine，直接跳过
     if (!chart || typeof create !== "function") return;
+
+    // Y 轴显示价 = USD 单价 × mul（价格/市值、USD/BNB 和 K 线同一套）
     const mul = scaleMultiplier(
       viewRef.current,
       scaleRef.current.supply,
@@ -249,10 +296,12 @@ export const TvChart = memo(function TvChart({
     const next = ordersRef.current;
     const draftLine = draftRef.current;
     const lines = linesRef.current;
+
+    // ── 1. 清理：React 已删的单 / draft 清空 → line.remove() ──
     const keep = new Set(next.map((o) => o.id));
     if (draftLine) keep.add(DRAFT_LINE_ID);
 
-    // React 里没了的线（撤单 / 预览转正式）要从图上摘掉
+    // React 里没了的线（撤单 / 预览转正式单 / draft 清空）要从图上摘掉
     for (const [id, entry] of lines) {
       if (!keep.has(id)) {
         try {
@@ -276,30 +325,30 @@ export const TvChart = memo(function TvChart({
         ),
       );
 
+    // ── 2. 拖动：TV 负责跟手，我们只在校准时写回 React ──
+    /** 绑 onMoving/onMove；getPrice() 是 Y 轴价，readUsd 除 mul 得到 USD 单价 */
+    /**
+     * 用户拖线松手 → onMove → 写回 React。
+     * 不用 onMoving：e4c1ae3 里 onMoving + setPrice 误触会把 draggingId 锁死，
+     * 之后面板改价/数量 sync 全被 skip，线上永远停在首次 seed 的 0.001。
+     */
     const bindDrag = (
       line: OrderLineApi,
       id: string,
       onPrice: (usd: number) => void,
     ) => {
-      const commit = function (this: OrderLineApi) {
+      line.onMove(function (this: OrderLineApi) {
+        if (suppressMoveRef.current) return;
         const usd = readUsd(this);
         if (usd != null) onPrice(usd);
-      };
-      // 拖动过程线由 TradingView 自己跟手；这里只记 id，松手再写 React，避免每帧 setState
-      try {
-        line.onMoving(function () {
-          draggingIdRef.current = id;
-        });
-      } catch {
-        /* 部分构建没有 onMoving */
-      }
-      line.onMove(function (this: OrderLineApi) {
-        draggingIdRef.current = null;
-        commit.call(this);
       });
     };
 
-    /** 建线 + 刷一次性样式；createOrderLine 在图表没 ready 时会抛，返回 undefined 让调用方跳过 */
+    /**
+     * ── 3. 建线：chart.createOrderLine() ──
+     * TV 在 K 线 pane 上画一条可编辑水平线；disableUndo 避免 Ctrl+Z 把线弄没。
+     * 样式（颜色/虚实/撤单钮）只建时刷一次，见 styleLine。
+     */
     const createEntry = (id: string, side: LimitSide, isDraft: boolean) => {
       let line: OrderLineApi;
       try {
@@ -324,13 +373,16 @@ export const TvChart = memo(function TvChart({
       styleLine(entry.line, side, isDraft);
     };
 
+    // ── 4. 已挂限价单：每条 order 对应一条实线 ──
     for (const order of next) {
       const id = order.id;
       let entry = lines.get(id);
       if (!entry) {
+        // 首次出现在 orders[]（TradePanel 点「挂限价」→ onPlace → setOrders）
         entry = createEntry(id, order.side, false);
         if (!entry) continue;
         bindDrag(entry.line, id, (usd) => onOrderMoveRef.current(id, usd));
+        // TV 线右侧 × 按钮；用户点撤 → 删线 + 通知 React 从 orders[] 移除
         entry.line.onCancel(function (this: OrderLineApi) {
           try {
             this.remove();
@@ -343,11 +395,16 @@ export const TvChart = memo(function TvChart({
       } else {
         restyleIfSideChanged(entry, order.side, false);
       }
-      // 正在被拖的线不回写，否则手里的线会被 React 的旧值拽回去（抖动）
-      if (draggingIdRef.current !== id)
-        syncLineValue(entry.line, order.priceUsd, order.tokenQty, mul);
+      syncLineValue(
+        entry.line,
+        order.priceUsd,
+        order.tokenQty,
+        mul,
+        suppressMoveRef,
+      );
     }
 
+    // ── 5. 预览线：TradePanel 输入限价时 draft 非 null，虚线、无 onCancel ──
     if (draftLine) {
       let entry = lines.get(DRAFT_LINE_ID);
       if (!entry) {
@@ -359,9 +416,13 @@ export const TvChart = memo(function TvChart({
       } else {
         restyleIfSideChanged(entry, draftLine.side, true);
       }
-      if (draggingIdRef.current !== DRAFT_LINE_ID) {
-        syncLineValue(entry.line, draftLine.priceUsd, draftLine.tokenQty, mul);
-      }
+      syncLineValue(
+        entry.line,
+        draftLine.priceUsd,
+        draftLine.tokenQty,
+        mul,
+        suppressMoveRef,
+      );
     }
   };
 
@@ -497,6 +558,7 @@ export const TvChart = memo(function TvChart({
     });
   }, [tokenId, yAxis, quote]);
 
+  /** orders/draft/轴/乘数变 → 把 React 限价状态同步到 TV OrderLine（不重建 widget） */
   useEffect(() => {
     syncOrderLinesRef.current();
   }, [orders, draft, yAxis, quote, supply, bnbUsd]);

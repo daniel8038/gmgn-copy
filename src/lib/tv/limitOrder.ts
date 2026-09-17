@@ -1,4 +1,13 @@
-/** 假限价单：只活在前端，用来在图上挂可拖的线。价格一律记 USD 单价。 */
+/**
+ * 假限价单：只活在前端，用来在图上挂可拖的线。价格一律记 USD 单价。
+ *
+ * 数据流（和 TvChart / TradePanel 的分工）：
+ *   TradePanel 输入 → makeDraft → TokenWorkspace draft state → TvChart 画虚线
+ *   点挂单 → createLimitOrder → orders[] → TvChart 画实线 + onCancel
+ *   拖线松手 → onMove/onDraftMove → orderWithPrice / makeDraft 更新 state
+ *
+ * chartPriceToUsd / usdToChartPrice：OrderLine 用 Y 轴显示价，state 存 USD 单价。
+ */
 
 export type LimitSide = "buy" | "sell"
 
