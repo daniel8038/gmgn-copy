@@ -36,16 +36,15 @@
  *   转换集中在 resolution.ts 的 toBackendInterval，换后端只改那张表。
  *
  * 【闭包内状态】
- *   subscribers  — Map<listenerGuid, Sub>   TV 实时订阅表（含 interval / view）
- *   klineRefs    — Map<interval, number>    同一周期被订阅几次
- *   klineStops   — Map<interval, unsub>     feed 退订句柄，换周期时释放
- *   stopMarks    — token:id 频道（只取 mark，与 K 线分开）
+ *   klineStops   — Map<listenerGuid, unsub>  每个 TV 订阅对应一条 WS + 退订函数
+ *   stopMarks    — token:id 频道（只收 mark，与 K 线分开）
  *   cachedMarks / marksLoad                 marks 缓存 + 首屏 single-flight
  *
- * 【订阅管理 — 三层】
- *   1. TV → datafeed：subscribeBars / unsubscribeBars，用 listenerGuid 标识
- *   2. datafeed → feed：按 interval 引用计数，换周期 = 退旧频道 + 订新频道
- *   3. feed → 后端：频道级引用计数（feed.ts），断线重连自动重放
+ * 【订阅管理 — 生产常见写法】
+ *   subscribeBars：feed.subscribe(kline 频道, msg => onTick(缩放后的 bar))，存退订函数
+ *   unsubscribeBars：调退订函数，Map 删 entry
+ *   换周期时 TV 会先 unsub 旧 guid 再 sub 新 guid，同一时刻通常只有 1 条 K 线订阅。
+ *   feed.ts 内部对同一频道做引用计数，断线重连自动重放。
  *
  * 【相关文件】
  *   chartView.ts   — chartSymbol / scaleMultiplier / pricescaleFor
@@ -256,17 +255,7 @@ function viewFromSymbol(symbolName: string, fallback: ChartView): ChartView {
 export function createDatafeed(ctx: DatafeedCtx) {
   const { tokenId, displayName } = ctx
 
-  /**
-   * TV 实时订阅表（第 1 层）。
-   * 后端已按 interval 推完整 OHLC，这里只存回调 + 当时的坐标轴设置。
-   */
-  const subscribers = new Map<
-    string,
-    { interval: string; onTick: (bar: TvBar) => void; view: ChartView }
-  >()
-
-  /** 第 2 层：每个 interval 的 WS 频道引用计数 + 退订句柄 */
-  const klineRefs = new Map<string, number>()
+  /** listenerGuid → 退订函数。TV 每次 subscribeBars 订一条，unsubscribeBars 退一条。 */
   const klineStops = new Map<string, () => void>()
 
   /** marks 内存缓存：HTTP 首屏 + WS 增量 upsert；getMarks 只读这里，不再重复 HTTP */
@@ -289,22 +278,6 @@ export function createDatafeed(ctx: DatafeedCtx) {
     if (cachedMarks.length > MAX_MARKS) cachedMarks.splice(0, cachedMarks.length - MAX_MARKS)
   }
 
-  /**
-   * WS kline 推送：后端给的已经是该 interval 的完整 OHLC。
-   * 只做缩放后转给 TV；bar.time 与图上最后一根相同时 TV 更新，不同则新增。
-   */
-  const onKline = (msg: FeedMsg) => {
-    if (msg.id !== tokenId) return
-    const interval = String(msg.interval ?? "")
-    const bar = toTvBar(msg.bar ?? msg)
-    if (!interval || !bar) return
-    subscribers.forEach((sub) => {
-      // 换周期瞬间可能收到上一个周期的残余推送，按 interval 过滤掉
-      if (sub.interval !== interval) return
-      sub.onTick(applyScale(bar, ctx, sub.view))
-    })
-  }
-
   /** token:id 只收 mark；1s bar 给顶栏 ticker，图表不走这条 */
   const onMarkMsg = (msg: FeedMsg) => {
     if (msg.type !== "mark" || msg.id !== tokenId) return
@@ -319,29 +292,6 @@ export function createDatafeed(ctx: DatafeedCtx) {
       side: raw.side === "sell" ? "sell" : "buy",
     })
     ctx.onMarksChange?.()
-  }
-
-  /** 首次订阅某 interval 才真正连 WS 频道；重复订阅只加引用 */
-  const acquireKline = (interval: string) => {
-    const next = (klineRefs.get(interval) ?? 0) + 1
-    klineRefs.set(interval, next)
-    if (next > 1) return
-    const channel = klineChannel(tokenId, interval)
-    // params 会随 subscribe 一起发给后端，断线重连时 feed 自动重放
-    klineStops.set(channel, feed.subscribe(channel, onKline, { id: tokenId, interval }))
-  }
-
-  /** 引用归零才退订，避免换周期来回切时频繁断连 */
-  const releaseKline = (interval: string) => {
-    const next = (klineRefs.get(interval) ?? 0) - 1
-    if (next > 0) {
-      klineRefs.set(interval, next)
-      return
-    }
-    klineRefs.delete(interval)
-    const channel = klineChannel(tokenId, interval)
-    klineStops.get(channel)?.()
-    klineStops.delete(channel)
   }
 
   /** 图表存活期间挂 token:id 收 mark；与 kline 频道独立 */
@@ -479,10 +429,7 @@ export function createDatafeed(ctx: DatafeedCtx) {
      * - onTick       TV 内部回调；后端每推一根 bar 就调一次
      * - listenerGuid TV 分配的订阅 id（换周期：unsub 旧 guid → sub 新 guid）
      *
-     * 生命周期示例（用户从 1 分钟切到 5 秒）：
-     *   subscribeBars(..., "1", guid-A)    → 订阅 kline:tok_0:1m
-     *   unsubscribeBars(guid-A)            → 退订 kline:tok_0:1m
-     *   subscribeBars(..., "5S", guid-B)   → 订阅 kline:tok_0:5s
+     * 生命周期（1m → 5s）：unsub guid-A → sub guid-B，同一时刻只有 1 条 K 线订阅。
      */
     subscribeBars: (
       symbolInfo: { ticker?: string; name?: string },
@@ -491,25 +438,30 @@ export function createDatafeed(ctx: DatafeedCtx) {
       listenerGuid: string,
     ) => {
       const interval = toBackendInterval(resolution)
-      subscribers.set(listenerGuid, {
-        interval,
-        onTick,
-        view: viewFromSymbol(symbolInfo.ticker ?? symbolInfo.name ?? tokenId, ctx.getView()),
-      })
-      acquireKline(interval)
-      // marks 走 token 频道，和 K 线周期无关，整个图表期间只挂一次
+      const view = viewFromSymbol(symbolInfo.ticker ?? symbolInfo.name ?? tokenId, ctx.getView())
+      const channel = klineChannel(tokenId, interval)
+
+      // WS 收到 bar → 解析 → 缩放 → 直接调 TV 给的 onTick
+      const stop = feed.subscribe(
+        channel,
+        (msg) => {
+          if (msg.id !== tokenId || String(msg.interval ?? "") !== interval) return
+          const bar = toTvBar(msg.bar ?? msg)
+          if (bar) onTick(applyScale(bar, ctx, view))
+        },
+        { id: tokenId, interval },
+      )
+      klineStops.set(listenerGuid, stop)
+
+      // marks 走 token 频道，和 K 线周期无关，有 K 线订阅时挂一次即可
       if (!stopMarks) stopMarks = feed.subscribe(`token:${tokenId}`, onMarkMsg)
     },
 
-    /**
-     * TV 换周期、销毁图表、setSymbol 时会调。
-     * 先按 interval 释放 K 线频道；所有 listener 都走了再断 marks 频道。
-     */
+    /** TV 换周期 / 关图表 / 切 symbol 时调。退订该 guid 的 WS，K 线全空时再断 marks。 */
     unsubscribeBars: (listenerGuid: string) => {
-      const sub = subscribers.get(listenerGuid)
-      subscribers.delete(listenerGuid)
-      if (sub) releaseKline(sub.interval)
-      if (subscribers.size === 0 && stopMarks) {
+      klineStops.get(listenerGuid)?.()
+      klineStops.delete(listenerGuid)
+      if (klineStops.size === 0 && stopMarks) {
         stopMarks()
         stopMarks = undefined
       }

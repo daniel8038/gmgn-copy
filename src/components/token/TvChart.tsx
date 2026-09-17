@@ -7,6 +7,9 @@
  * - 切价格/市值、USD/BNB：setSymbol 换 ticker，并恢复可视区间 + 自动缩放 Y 轴
  * - 切 KOL/我的成交：只 refreshMarks，不重建图
  * - 假限价单：createOrderLine，订单状态在 React，线在图表里拖/撤
+ *
+ * ref 很多：TV 是命令式 iframe  widget，见组件内「为什么这么多 ref」注释块。
+ * 三个 Effect 分工：① boot 建 widget  ② yAxis/quote 换 symbol  ③ orders 同步限价线
  */
 import { memo, useEffect, useRef } from "react";
 import {
@@ -169,21 +172,60 @@ export const TvChart = memo(function TvChart({
   onOrderCancel,
   onDraftMove,
 }: TvChartProps) {
+  /**
+   * ═══ 为什么这么多 ref？══════════════════════════════════════════════
+   *
+   * TradingView 是「命令式 + iframe」：widget / chart / OrderLine 都是浏览器里的
+   * 长生命周期对象，不是 React 子组件。K 线 tick 在 datafeed 里更新，也不走 React。
+   *
+   * 若把这些都放进 useState / 直接闭包 props：
+   * - 每次父组件 re-render 就要 widget.remove() 重建 → 图表闪、WS 重连、体验崩
+   * - createDatafeed / bindDrag / onCancel 只在「建线、boot」时绑一次，闭包会陈旧
+   *
+   * 所以拆成三类 ref（下面分组注释）：
+   *   A. TV 实例句柄 — 挂载 DOM、widget、chart API
+   *   B. 最新 props 镜像 — 每次 render 写 .current，异步回调里读最新值
+   *   C. 命令式副作用 — 限价线 Map、拖动中 id、顶栏重绘、symbol 去重
+   *
+   * 配合 memo：父组件 price/orders 变了，TvChart 可以 re-render 只同步限价线，
+   * 但不会拆掉整个 TradingView widget。
+   * ═══════════════════════════════════════════════════════════════════
+   */
+
+  // ── A. TV 实例句柄（boot effect 写入，cleanup 清空）────────────────
+  /** 图表挂载的 DOM；TradingView.widget({ container }) 指向这里 */
   const hostRef = useRef<HTMLDivElement>(null);
+  /** widget 本体；只在 tokenId/symbol 变化时 remove 重建 */
   const widgetRef = useRef<WidgetApi | null>(null);
+  /** onChartReady 后的 chart API：setSymbol / refreshMarks / createOrderLine */
   const chartRef = useRef<ChartApi | null>(null);
+
+  // ── B. 最新 props 镜像（render 末尾写 .current，不触发 effect 重跑）──
+  /** datafeed.getView、顶栏按钮、限价线换算都读这个，避免闭包停在旧 view */
   const viewRef = useRef(view);
+  /** supply + bnbUsd；datafeed 缩放和 OrderLine 价格 ↔ USD 换算用 */
   const scaleRef = useRef({ supply, bnbUsd });
+  /** 父组件回调；mountChartHeader 里点击切轴时调，header 不随 props 重建 */
   const onViewChangeRef = useRef(onViewChange);
+  /** 限价单列表 / 预览；syncOrderLines 读最新，不必把 orders 放进 boot 依赖 */
   const ordersRef = useRef(orders);
   const draftRef = useRef(draft);
+  /** 拖线 / 撤单回调；bindDrag、onCancel 只绑一次，通过 ref 调最新父函数 */
   const onOrderMoveRef = useRef(onOrderMove);
   const onOrderCancelRef = useRef(onOrderCancel);
   const onDraftMoveRef = useRef(onDraftMove);
+
+  // ── C. 命令式副作用（React 管不了的 TV 对象状态）──────────────────
+  /** 图上已创建的 OrderLine 实例；React state 里没有这些 iframe 里的线 */
   const linesRef = useRef(new Map<string, LineEntry>());
+  /** 正在拖哪条线；拖动中不回写 React，防止旧 props 把线拽回去抖动 */
   const draggingIdRef = useRef<string | null>(null);
+  /** mountChartHeader 返回的重绘函数；showKol 等变时刷新 iframe 顶栏按钮态 */
   const paintHeaderRef = useRef<(() => void) | null>(null);
+  /** 当前 chartSymbol；和 next 比可避免重复 setSymbol（同轴不触发整图重载） */
   const symbolRef = useRef(chartSymbol(tokenId, view));
+
+  // 每轮 render 同步 B 组：读 ref 的地方永远是最新 props，无需把 props 加进 boot deps
   viewRef.current = view;
   scaleRef.current = { supply, bnbUsd };
   onViewChangeRef.current = onViewChange;
@@ -193,6 +235,7 @@ export const TvChart = memo(function TvChart({
   onOrderCancelRef.current = onOrderCancel;
   onDraftMoveRef.current = onDraftMove;
 
+  /** 限价线同步逻辑；用 ref 包函数体，effect / setSymbol 回调里调 .current() 避免陈旧闭包 */
   const syncOrderLinesRef = useRef<() => void>(() => {});
   syncOrderLinesRef.current = () => {
     const chart = chartRef.current;
